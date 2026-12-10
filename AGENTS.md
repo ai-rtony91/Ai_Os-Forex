@@ -61,6 +61,12 @@ If a template, workflow, report, telemetry item, generated output, or example co
 
 Changes to packet law, authority hierarchy, validation requirements, prompt routing, execution token requirements, identity requirements, or AI assistant conduct belong in `AGENTS.md` or an explicitly delegated authority file. Templates must not create new governance law.
 
+27. Use approved lessons before work and prove their use:
+    - Before work or a retry, BOSS, the Supervisor, the assigned worker and the different reviewer check approved lessons in `AAR.md` and the existing job record. Before starting, record the applicable lesson and the action it changes, or record what was checked and that no lesson applies.
+    - Before acceptance, the different reviewer links same-job evidence showing whether the action happened and what it improved. A checkbox, copied phrase, plan or receipt alone is not proof. Mark missing proof as unproved. Do not rerun work to create proof.
+    - After a failure, repeated step or missed handoff, preserve the evidence and the confirmed cause or `UNKNOWN`. Add the smallest useful lesson once to that same job record and consult it before a retry.
+    - Keep the existing owner and different review. Do not add a duplicate board, task, timer or review.
+
 ## AIOS Development Hierarchy And Governance Doctrine Rule
 
 `AGENTS.md` remains the top repository authority for AIOS packet governance, assistant conduct, protected-action gates, and authority delegation.
