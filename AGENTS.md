@@ -422,6 +422,23 @@ Recovery rules:
 - If the issue is stale state or known backlog, reference `docs/governance/AI_OS_REPO_MEMORY.md`.
 - If the issue is prompt routing or execution authorization, reference `AGENTS.md`.
 
+## Required Browser UI Checks
+
+For work that builds or changes browser-based pages, buttons, menus, forms or pop-up windows, the assigned worker must complete the following before reporting the UI change finished:
+
+1. Use Playwright to exercise the changed behavior and check the expected visible result, including relevant buttons, forms, navigation and open/close actions.
+2. Check the affected screens at desktop and phone-sized widths for hidden controls, cut-off text and unwanted sideways scrolling.
+3. Run axe-core on the affected screens and open states. Save its violations and incomplete findings; an incomplete finding is not a pass or a confirmed defect.
+4. Inspect the rendered screen and check relevant keyboard use. Automated scans do not replace visual inspection, keyboard checks or required real-device checks.
+5. Save the exact build/source identity, tool versions, commands, scope, screenshots and results in the existing work record. Keep failed attempts and distinguish new or affected failures from known pre-existing findings. Never hide a failure, weaken an assertion or skip a required check just to report a pass.
+6. Send the saved evidence to Main for a named independent review and recorded acceptance or correction. A worker must not call a UI change finished while a required result for that change is failed, missing or unproved.
+
+Reuse accepted checks for untouched work. Repeat a check only when its relevant input changed, a new fault was found or the earlier result did not answer the required question; state the reason. Use the existing approved, pinned tools and environment, and check for them before proposing another installation. If a tool, input or permission is missing, name it and its responsible owner in the existing record; continue other ready, approved work.
+
+These checks cover browser-based interfaces. Native Windows application windows need suitable native UI checks. Phone-sized browser runs and fictional sessions do not prove physical-phone operation, real sign-in, live data or trading. Keep those results separate.
+
+BOSS sets priorities; Main keeps the existing worker/reviewer and acceptance route. This rule creates no new manager, board or timer, grants no new access or execution permission, and does not restart healthy workers or reopen accepted work without a specific new reason. For an existing session, record actual receipt before claiming that the worker has adopted the rule. Preserve the four known findings from the December 10 dashboard checks until separately resolved.
+
 ## AI_OS Completion Report Format Rule
 
 Successful Codex tasks must use completion headings, not failure headings.
