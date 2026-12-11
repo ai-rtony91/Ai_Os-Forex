@@ -1,6 +1,7 @@
 import importlib
 import json
 from hashlib import sha256
+from datetime import datetime
 from pathlib import Path
 import sys
 from types import ModuleType
@@ -226,4 +227,70 @@ def test_recovery_refuses_nonfinite_snapshot_before_rebuilding_missing_view(prac
 
     assert not history.exists()
     assert _files(result.parent) == before
+    assert [mock.call_count for mock in calls] == [1, 1, 1]
+
+
+def test_recovery_keeps_the_known_close_when_stopped_just_after_saving_the_buy(practice, monkeypatch, tmp_path):
+    entry, calls = practice
+    job = tmp_path / "interrupted-after-buy"
+    monkeypatch.setattr(journal, "utc_now_iso", lambda: "2026-12-10T23:59:00+00:00")
+    monkeypatch.setattr(paper_execution, "utc_now_iso", lambda: "2026-12-11T00:01:00+00:00")
+
+    class SimulatedInterruption(BaseException):
+        pass
+
+    save_open = journal.JournalWriter.write_trade_opened
+
+    def interrupt_after_saved_buy(self, trade, **options):
+        save_open(self, trade, **options)
+        raise SimulatedInterruption
+
+    with monkeypatch.context() as fault:
+        fault.setattr(journal.JournalWriter, "write_trade_opened", interrupt_after_saved_buy)
+        with pytest.raises(SimulatedInterruption):
+            entry.run_offline_practice(job_id=job.name, output_dir=tmp_path)
+    assert calls[-1].return_value["final_cash"] == 502
+    assert not (job / "result.json").exists()
+    assert not (job / "journal" / ".forex-recovery.pending").exists()
+    writer = journal.JournalWriter(job / "journal")
+    assert [row["event_type"] for row in writer.trade_events()] == ["paper_trade_opened"]
+    store = DurableJournal(job / "journal")
+    first_copy = store._read_store(store.path)
+    assert first_copy == store._read_store(store.backup)
+
+    recovered = entry.reopen_offline_practice(job_id=job.name, output_dir=tmp_path)
+
+    assert (recovered["balance"], recovered["job_order_count"]) == (502, 2)
+    assert recovered["daily_order_count"] == 0
+    assert recovered["open_trades"] == [] and recovered["result_sha256"] is None
+    closed, = recovered["closed_trades"]
+    assert (closed["trade_id"], closed["exit_paper_order_id"], closed["pnl_usd"]) == ("mock-buy", "mock-sell", 2)
+    assert datetime.fromisoformat(closed["opened_at"]) <= datetime.fromisoformat(closed["closed_at"])
+    rows = list(writer.trade_events())
+    assert [row["event_type"] for row in rows] == ["paper_trade_opened", "paper_trade_closed"]
+    assert rows[1]["timestamp"] == "2026-12-10T23:59:00+00:00"
+    assert rows[0]["payload"]["opened_at"] == rows[0]["timestamp"]
+    assert rows[1]["payload"]["closed_at"] == rows[1]["timestamp"]
+    assert store._read_store(store.path) == store._read_store(store.backup)
+    repaired = _files(job)
+    assert entry.reopen_offline_practice(job_id=job.name, output_dir=tmp_path) == recovered
+    assert _files(job) == repaired
+    assert [mock.call_count for mock in calls] == [1, 1, 1]
+
+
+def test_recovery_leaves_a_genuine_buy_open_when_no_close_was_accepted(practice, tmp_path):
+    entry, calls = practice
+    controller = calls[-1]
+    controller.return_value.update(session_status="incomplete", trades_accepted=1, realized_pnl=0, final_cash=500,
+                                   ledger_records=controller.return_value["ledger_records"][:1])
+    result, status = entry.run_offline_practice(job_id="open-only", output_dir=tmp_path)
+    assert status == "blocked"
+    original = _files(result.parent)
+
+    recovered = entry.reopen_offline_practice(job_id="open-only", output_dir=tmp_path)
+
+    assert recovered["closed_trades"] == []
+    assert [trade["trade_id"] for trade in recovered["open_trades"]] == ["mock-buy"]
+    assert (recovered["balance"], recovered["job_order_count"]) == (500, 1)
+    assert _files(result.parent) == original
     assert [mock.call_count for mock in calls] == [1, 1, 1]

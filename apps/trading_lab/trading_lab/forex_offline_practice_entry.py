@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, replace
+from datetime import datetime
 from decimal import Decimal
 from hashlib import sha256
 from math import isfinite
@@ -13,10 +14,11 @@ import re
 from sqlite3 import DatabaseError
 from stat import S_ISREG
 
+from automation.forex_engine import journal as journal_clock
 from automation.forex_engine.config import ForexEngineConfig
 from automation.forex_engine.durable_journal import DurableJournal
 from automation.forex_engine.journal import JournalWriter
-from automation.forex_engine.models import Direction, EngineMode, PaperTrade, TradeOutcome, TradeStatus, utc_now_iso
+from automation.forex_engine.models import Direction, EngineMode, PaperTrade, TradeOutcome, TradeStatus
 from automation.forex_engine.multi_trade_queue import build_multi_trade_queue
 from automation.forex_engine.paper_execution import PaperExecutionEngine
 from automation.forex_engine.strategy_candidates import generate_strategy_candidates
@@ -167,23 +169,36 @@ def _save_trade_journal(job: Path, receipt: dict) -> None:
     risk_amount = (entry_price - signal["stop_loss"]) * PRACTICE_UNITS
     if risk_amount <= 0 or not _finite_number(risk_amount):
         raise ValueError("The saved practice opening fill does not have a stop below it.")
+    opened_at = journal_clock.utc_now_iso()
+    metadata = {"job_id": job.name, "candidate_id": signal["candidate_id"]}
+    if len(records) == 2 and _linked_close(buy, records[1]):
+        # The controller already filled both orders. Protect the known close in
+        # the same durable save as the open, before writing the separate close row.
+        metadata["accepted_exit"] = {"fill": records[1], "accepted_at": opened_at}
     trade = PaperTrade(trade_id=buy["paper_order_id"], mode=EngineMode.PAPER_ONLY, symbol=SYMBOL,
                        timeframe="1m", direction=Direction.BUY, entry_price=entry_price,
                        stop_loss=signal["stop_loss"], take_profit=signal["take_profit"],
                        position_size_units=PRACTICE_UNITS, risk_amount_usd=risk_amount,
-                       confidence_score=signal["score"], metadata={"job_id": job.name, "candidate_id": signal["candidate_id"]})
+                       confidence_score=signal["score"], opened_at=opened_at, metadata=metadata)
     writer = JournalWriter(job / "journal")
     with writer.recovery_session():
-        writer.write_trade_opened(trade, request_id=job.name)
+        writer.write_trade_opened(trade, request_id=job.name, timestamp=opened_at)
         if len(records) > 1:
-            if len(records) != 2 or not _linked_close(buy, records[1]):
+            if "accepted_exit" not in metadata:
                 raise ValueError("The saved practice close does not match its opening record.")
-            sell = records[1]
-            pnl = sell["realized_pnl"]
-            outcome = TradeOutcome.WIN if pnl > 0 else TradeOutcome.LOSS if pnl < 0 else TradeOutcome.BREAKEVEN
-            writer.write_trade_closed(replace(trade, status=TradeStatus.CLOSED, exit_price=sell["fill_price"],
-                                              closed_at=utc_now_iso(), pnl_usd=pnl, outcome=outcome,
-                                              metadata={**trade.metadata, "exit_paper_order_id": sell["paper_order_id"]}))
+            closing_time = _ordered_practice_time(opened_at, journal_clock.utc_now_iso())
+            writer.write_trade_closed(replace(_accepted_close(trade), closed_at=closing_time), timestamp=closing_time)
+
+
+def _accepted_close(trade: PaperTrade) -> PaperTrade:
+    saved = trade.metadata["accepted_exit"]
+    sell = saved.get("fill") if isinstance(saved, dict) else None
+    if not isinstance(sell, dict) or not _linked_close({"paper_order_id": trade.trade_id}, sell):
+        raise ValueError("The saved practice close does not match its opening record.")
+    pnl = sell["realized_pnl"]
+    outcome = TradeOutcome.WIN if pnl > 0 else TradeOutcome.LOSS if pnl < 0 else TradeOutcome.BREAKEVEN
+    return replace(trade, status=TradeStatus.CLOSED, exit_price=sell["fill_price"], closed_at=saved.get("accepted_at"),
+                   pnl_usd=pnl, outcome=outcome, metadata={**trade.metadata, "exit_paper_order_id": sell["paper_order_id"]})
 
 
 def _prepare(receipt: dict) -> tuple[list[dict], dict, dict] | None:
@@ -325,30 +340,70 @@ def reopen_offline_practice(*, job_id: str, output_dir: Path) -> dict:
     config = ForexEngineConfig(starting_balance_usd=STARTING_BALANCE)
     try:
         with PaperExecutionEngine.restartable(config, risk_engine=None, journal_writer=writer) as engine:
-            rows = list(writer.trade_events())
-            _check_saved_numbers(rows)
-            events = [row["payload"] for row in rows]
-            if not events or any(row.get("metadata", {}).get("job_id") != job_id for row in events):
-                raise ValueError("No acknowledged records for this practice job were found.")
-            exits = {row["trade_id"]: row["metadata"].get("exit_paper_order_id")
-                     for row in events if row["status"] == TradeStatus.CLOSED}
-            if any(not isinstance(order_id, str) or not order_id for order_id in exits.values()):
-                raise ValueError("A saved close is missing its practice order ID.")
-            closed = [{**asdict(trade), "exit_paper_order_id": exits[trade.trade_id]} for trade in engine.closed_trades]
-            if saved_result is not None and saved_result.get("status") == "completed":
-                _verify_completed_result(saved_result.get("trade_result", {}), engine, closed)
-            return {"status": "recovered", "job_id": job_id, "mode": "PAPER_ONLY",
-                    "result_path": str(result_path) if saved_bytes is not None else None,
-                    "result_sha256": sha256(saved_bytes).hexdigest() if saved_bytes is not None else None,
-                    "saved_result": saved_result, "daily_order_count": engine.daily_fill_count,
-                    "daily_trade_count": engine.daily_trade_count,
-                    "job_order_count": len(engine.open_trades) + 2 * len(closed),
-                    "balance": engine.current_balance_usd, "open_trades": [asdict(trade) for trade in engine.open_trades],
-                    "closed_trades": closed,
-                    "journal_sha256": {path.name: sha256(path.read_bytes()).hexdigest()
-                                       for path in sorted(journal.glob("forex_paper_journal_*.jsonl"))}}
+            rows = _practice_rows(writer, job_id)
+            if not _finish_accepted_close(writer, engine, rows):
+                return _recovered_snapshot(writer, engine, rows, result_path, saved_bytes, saved_result)
+        # Replay from disk after finishing the acknowledged result. Never submit
+        # or close an order through either simulator during recovery.
+        with PaperExecutionEngine.restartable(config, risk_engine=None, journal_writer=writer) as engine:
+            return _recovered_snapshot(writer, engine, _practice_rows(writer, job_id), result_path, saved_bytes, saved_result)
     except DatabaseError as error:
         raise ValueError("The practice journal database could not be read safely.") from error
+
+
+def _practice_rows(writer: JournalWriter, job_id: str) -> list[dict]:
+    rows = list(writer.trade_events())
+    _check_saved_numbers(rows)
+    if not rows or any(row["payload"].get("metadata", {}).get("job_id") != job_id for row in rows):
+        raise ValueError("No acknowledged records for this practice job were found.")
+    return rows
+
+
+def _finish_accepted_close(writer: JournalWriter, engine: PaperExecutionEngine, rows: list[dict]) -> bool:
+    if len(engine.open_trades) != 1 or engine.closed_trades:
+        return False
+    trade = engine.open_trades[0]
+    if "accepted_exit" not in trade.metadata:
+        return False
+    if trade.symbol != SYMBOL or trade.direction != Direction.BUY or trade.position_size_units != PRACTICE_UNITS:
+        raise ValueError("The saved practice open does not match the accepted close.")
+    closing = _accepted_close(trade)
+    opened = next(row for row in rows if row["event_type"] == "paper_trade_opened"
+                  and row["payload"]["trade_id"] == trade.trade_id)
+    closing_time = _ordered_practice_time(closing.closed_at, trade.opened_at, opened["timestamp"])
+    writer.write_trade_closed(replace(closing, closed_at=closing_time), timestamp=closing_time)
+    return True
+
+
+def _ordered_practice_time(*saved_times: str) -> str:
+    try:
+        times = [datetime.fromisoformat(stamp) for stamp in saved_times]
+        if any(stamp.utcoffset() is None for stamp in times):
+            raise ValueError("A practice trade timestamp needs a time zone.")
+    except (TypeError, ValueError) as error:
+        raise ValueError("The saved practice trade has an invalid timestamp.") from error
+    return max(times).isoformat()
+
+
+def _recovered_snapshot(writer, engine, rows, result_path, saved_bytes, saved_result) -> dict:
+    events = [row["payload"] for row in rows]
+    exits = {row["trade_id"]: row["metadata"].get("exit_paper_order_id")
+             for row in events if row["status"] == TradeStatus.CLOSED}
+    if any(not isinstance(order_id, str) or not order_id for order_id in exits.values()):
+        raise ValueError("A saved close is missing its practice order ID.")
+    closed = [{**asdict(trade), "exit_paper_order_id": exits[trade.trade_id]} for trade in engine.closed_trades]
+    if saved_result is not None and saved_result.get("status") == "completed":
+        _verify_completed_result(saved_result.get("trade_result", {}), engine, closed)
+    return {"status": "recovered", "job_id": result_path.parent.name, "mode": "PAPER_ONLY",
+            "result_path": str(result_path) if saved_bytes is not None else None,
+            "result_sha256": sha256(saved_bytes).hexdigest() if saved_bytes is not None else None,
+            "saved_result": saved_result, "daily_order_count": engine.daily_fill_count,
+            "daily_trade_count": engine.daily_trade_count,
+            "job_order_count": len(engine.open_trades) + 2 * len(closed),
+            "balance": engine.current_balance_usd, "open_trades": [asdict(trade) for trade in engine.open_trades],
+            "closed_trades": closed,
+            "journal_sha256": {path.name: sha256(path.read_bytes()).hexdigest()
+                               for path in sorted(writer.journal_dir.glob("forex_paper_journal_*.jsonl"))}}
 
 
 def _check_saved_numbers(value) -> None:

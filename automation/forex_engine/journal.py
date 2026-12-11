@@ -194,10 +194,10 @@ class JournalWriter:
             else:
                 self._commit_pending(record)
 
-    def write_event(self, event_type, payload):
+    def write_event(self, event_type, payload, *, timestamp=None):
         event = JournalEvent(
             event_type=event_type,
-            timestamp=utc_now_iso(),
+            timestamp=utc_now_iso() if timestamp is None else timestamp,
             mode=EngineMode.PAPER_ONLY,
             payload=payload,
         )
@@ -221,14 +221,14 @@ class JournalWriter:
                 handle.write(json.dumps(asdict(event), sort_keys=True) + "\n")
         return event
 
-    def write_trade_opened(self, trade, *, request_id=None):
+    def write_trade_opened(self, trade, *, request_id=None, timestamp=None):
         payload = self._trade_payload(trade)
         if request_id is not None:
             payload["request_id"] = request_id
-        return self.write_event("paper_trade_opened", payload)
+        return self.write_event("paper_trade_opened", payload, timestamp=timestamp)
 
-    def write_trade_closed(self, trade):
-        return self.write_event("paper_trade_closed", self._trade_payload(trade))
+    def write_trade_closed(self, trade, *, timestamp=None):
+        return self.write_event("paper_trade_closed", self._trade_payload(trade), timestamp=timestamp)
 
     def _trade_payload(self, trade):
         if self._recovery_open:
