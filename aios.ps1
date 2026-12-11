@@ -486,7 +486,7 @@ switch ($Mode) {
         }
         $python = Join-Path $PSScriptRoot ".venv/Scripts/python.exe"
         if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
-            $python = (Get-Command python -CommandType Application -ErrorAction Stop).Source
+            $python = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
         }
         & $python -B (Join-Path $PSScriptRoot "aios.py") forex-practice --job-id $ForexPracticeJobId --output-dir $ForexPracticeOutputDir
         exit $LASTEXITCODE
