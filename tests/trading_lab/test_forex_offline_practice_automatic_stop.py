@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from test_forex_offline_practice_recovery import ENTRY, ROOT, practice
+from tests.trading_lab.test_forex_offline_practice_recovery import ENTRY, ROOT, practice
 
 
 @pytest.fixture

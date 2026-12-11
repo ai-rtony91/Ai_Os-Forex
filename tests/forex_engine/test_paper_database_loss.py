@@ -6,7 +6,7 @@ import sqlite3
 import pytest
 
 from automation.forex_engine.durable_journal import DurableJournal
-from test_paper_restart import resume, setup_case
+from tests.forex_engine.test_paper_restart import resume, setup_case
 
 
 def save_only_first_copy(monkeypatch):

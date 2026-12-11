@@ -6,7 +6,7 @@ import pytest
 
 from automation.forex_engine import journal, paper_execution
 from automation.forex_engine.risk import RiskEngine
-from test_paper_restart import resume, setup_case
+from tests.forex_engine.test_paper_restart import resume, setup_case
 
 
 def interrupt_main_save(monkeypatch):

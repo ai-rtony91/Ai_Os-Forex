@@ -7,7 +7,7 @@ import pytest
 from automation.forex_engine import journal
 from automation.forex_engine.paper_execution import PaperExecutionEngine
 from automation.forex_engine.risk import RiskEngine
-from test_paper_restart import resume, setup_case
+from tests.forex_engine.test_paper_restart import resume, setup_case
 
 
 def test_older_verified_journal_is_copied_and_can_be_rebuilt(tmp_path):
