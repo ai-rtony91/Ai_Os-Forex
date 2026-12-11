@@ -21,13 +21,17 @@
     [ValidateSet("DRY_RUN","APPLY")]
     [string]$ExecutionMode = "DRY_RUN",
     [string]$ForexPracticeJobId = "",
-    [string]$ForexPracticeOutputDir = ""
+    [string]$ForexPracticeOutputDir = "",
+    [switch]$ForexPracticeRecoverOnly,
+    [switch]$ForexPracticeAutomaticStop
 )
 
 Set-StrictMode -Off
 $ErrorActionPreference = "Stop"
 
-if ($Mode -ne "forex-practice" -and ($PSBoundParameters.ContainsKey("ForexPracticeJobId") -or $PSBoundParameters.ContainsKey("ForexPracticeOutputDir"))) {
+if ($Mode -ne "forex-practice" -and ($PSBoundParameters.ContainsKey("ForexPracticeJobId") -or
+        $PSBoundParameters.ContainsKey("ForexPracticeOutputDir") -or $PSBoundParameters.ContainsKey("ForexPracticeRecoverOnly") -or
+        $PSBoundParameters.ContainsKey("ForexPracticeAutomaticStop"))) {
     throw "Forex practice options require -Mode forex-practice."
 }
 
@@ -477,24 +481,37 @@ switch ($Mode) {
     "forex-practice" {
         if ($args.Count -ne 0) { throw "Unexpected arguments for -Mode forex-practice." }
         foreach ($parameter in $PSBoundParameters.Keys) {
-            if ($parameter -notin @("Mode", "ForexPracticeJobId", "ForexPracticeOutputDir")) {
+            if ($parameter -notin @("Mode", "ForexPracticeJobId", "ForexPracticeOutputDir", "ForexPracticeRecoverOnly", "ForexPracticeAutomaticStop")) {
                 throw "Parameter $parameter cannot be combined with -Mode forex-practice."
             }
         }
         if ([string]::IsNullOrWhiteSpace($ForexPracticeJobId) -or [string]::IsNullOrWhiteSpace($ForexPracticeOutputDir)) {
             throw "Forex practice requires -ForexPracticeJobId and -ForexPracticeOutputDir."
         }
+        if ($ForexPracticeRecoverOnly -and $ForexPracticeAutomaticStop) {
+            throw "Forex practice recovery cannot be combined with an automatic-stop trade."
+        }
         $python = Join-Path $PSScriptRoot ".venv/Scripts/python.exe"
         if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
             $python = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
         }
-        & $python -B (Join-Path $PSScriptRoot "aios.py") forex-practice --job-id $ForexPracticeJobId --output-dir $ForexPracticeOutputDir
+        $practiceArgs = @("-B", (Join-Path $PSScriptRoot "aios.py"), "forex-practice",
+                          "--job-id", $ForexPracticeJobId, "--output-dir", $ForexPracticeOutputDir)
+        if ($ForexPracticeRecoverOnly) {
+            $practiceArgs += "--recover-only"
+        }
+        if ($ForexPracticeAutomaticStop) {
+            $practiceArgs += "--automatic-stop"
+        }
+        & $python @practiceArgs
         exit $LASTEXITCODE
     }
     "help" {
         Write-Host ""
         Write-Host "Available commands:"
         Write-Host ".\aios.ps1 -Mode forex-practice -ForexPracticeJobId <new ID> -ForexPracticeOutputDir <existing folder>"
+        Write-Host "Add -ForexPracticeRecoverOnly to reopen an existing practice job without placing orders."
+        Write-Host "Add -ForexPracticeAutomaticStop to test an automatic close using invented prices."
         Write-Host ".\aios.ps1 -Mode daily    # run normal daily flow"
         Write-Host ".\aios.ps1 -Mode morning  # run morning operations intelligence"
         Write-Host ".\aios.ps1 -Mode status   # show health, next action, inbox"

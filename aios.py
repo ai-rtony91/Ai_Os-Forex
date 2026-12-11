@@ -19,11 +19,21 @@ def _forex_practice(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="aios.py forex-practice", description="Run one invented-price Forex practice case.")
     parser.add_argument("--job-id", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--recover-only", action="store_true", help="Reopen the named offline job without placing orders.")
+    scenario.add_argument("--automatic-stop", action="store_true", help="Test the automatic stop using invented prices.")
     args = parser.parse_args(argv)
-    from apps.trading_lab.trading_lab.forex_offline_practice_entry import run_offline_practice
 
     try:
-        path, status = run_offline_practice(job_id=args.job_id, output_dir=args.output_dir)
+        if args.recover_only:
+            from apps.trading_lab.trading_lab.forex_offline_practice_entry import reopen_offline_practice
+
+            print(json.dumps(reopen_offline_practice(job_id=args.job_id, output_dir=args.output_dir), allow_nan=False))
+            return 0
+        from apps.trading_lab.trading_lab.forex_offline_practice_entry import run_offline_practice
+
+        options = {"automatic_stop": True} if args.automatic_stop else {}
+        path, status = run_offline_practice(job_id=args.job_id, output_dir=args.output_dir, **options)
     except (OSError, ValueError) as error:
         print(json.dumps({"status": "blocked", "job_id": args.job_id, "reason": str(error)}), file=sys.stderr)
         return 2

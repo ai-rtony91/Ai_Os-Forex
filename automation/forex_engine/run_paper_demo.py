@@ -1,6 +1,9 @@
 """Run the AI_OS Forex Engine v1 Sprint 1 PAPER_ONLY demo."""
 
+import argparse
+import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -15,7 +18,29 @@ from automation.forex_engine.risk import RiskEngine
 from automation.forex_engine.signals import create_demo_signals
 
 
-def main() -> int:
+def restartable_demo(journal_dir: Path, request_id: str) -> int:
+    config = replace(ForexEngineConfig(), journal_dir=str(journal_dir))
+    validate_config(config)
+    signal = create_demo_signals()[0]
+    assessment = ConfidenceEngine(config).score_signal(signal)
+    with PaperExecutionEngine.restartable(config, RiskEngine(config), JournalWriter(journal_dir)) as engine:
+        trade = engine.submit_signal(signal, assessment, request_id=request_id)
+        closed = engine.close_trade(trade.trade_id, signal.take_profit)
+        print(json.dumps({"mode": closed.mode, "trade_id": closed.trade_id, "status": closed.status,
+                          "daily_trades": engine.daily_trade_count, "daily_fills": engine.daily_fill_count,
+                          "balance_usd": engine.current_balance_usd}))
+    return 0
+
+
+def main(argv=None) -> int:
+    if argv:
+        parser = argparse.ArgumentParser(description="Run or resume one local PAPER_ONLY example.")
+        parser.add_argument("--restartable-journal", type=Path, required=True,
+                            help="Dedicated local journal folder for this practice engine.")
+        parser.add_argument("--request-id", required=True, help="Reuse the same ID to repeat the same request.")
+        args = parser.parse_args(argv)
+        return restartable_demo(args.restartable_journal, args.request_id)
+
     config = ForexEngineConfig()
     validate_config(config)
 
@@ -61,4 +86,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))
