@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import sys
 
 
 # Keep the CLI entrypoint available while allowing `import aios.modules.*`.
@@ -14,11 +15,28 @@ if _AIOS_PACKAGE_DIR.is_dir():
     if __spec__ is not None:
         __spec__.submodule_search_locations = __path__
 
-from automation.orchestration.aios_master_runtime_v1 import AIOSMasterRuntime, ResumeRejected, RuntimeBlocked, run
+def _forex_practice(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="aios.py forex-practice", description="Run one invented-price Forex practice case.")
+    parser.add_argument("--job-id", required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    args = parser.parse_args(argv)
+    from apps.trading_lab.trading_lab.forex_offline_practice_entry import run_offline_practice
+
+    try:
+        path, status = run_offline_practice(job_id=args.job_id, output_dir=args.output_dir)
+    except (OSError, ValueError) as error:
+        print(json.dumps({"status": "blocked", "job_id": args.job_id, "reason": str(error)}), file=sys.stderr)
+        return 2
+    print(json.dumps({"status": status, "job_id": args.job_id, "result_path": str(path)}))
+    return 0 if status == "completed" else 2
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="aios.py")
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments and arguments[0] == "forex-practice":
+        return _forex_practice(arguments[1:])
+
+    parser = argparse.ArgumentParser(prog="aios.py", epilog="For the offline Forex command, see aios.py forex-practice --help.")
     parser.add_argument("command", choices=("status", "plan", "run", "resume", "validate"))
     parser.add_argument("--mode", choices=("DRY_RUN", "APPLY"), default="DRY_RUN")
     parser.add_argument("--mission-contract", type=Path)
@@ -27,9 +45,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--invocation-timebox-seconds", type=int)
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--format", choices=("text", "json"), default="text")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(arguments)
     if args.max_cycles <= 0 or args.timebox_seconds <= 0:
         parser.error("Cycle and time limits must be positive")
+    from automation.orchestration.aios_master_runtime_v1 import AIOSMasterRuntime, ResumeRejected, RuntimeBlocked, run
+
     try:
         result = run(repo_root=Path(__file__).resolve().parent, command=args.command, mode=args.mode, mission_contract=args.mission_contract,
                      max_cycles=args.max_cycles, timebox_seconds=args.timebox_seconds, state_dir=args.state_dir,

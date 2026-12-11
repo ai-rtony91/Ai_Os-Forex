@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet("help","daily","morning","swarm","status","resume","workers","runtime","supervisor","mission","runner","queue","telemetry","relay","packet","layout","control","finish-pr","hud","autonomy-status","autonomy-next","approval-status","self-build-status")]
+    [ValidateSet("help","daily","morning","swarm","status","resume","workers","runtime","supervisor","mission","runner","queue","telemetry","relay","packet","layout","control","finish-pr","hud","autonomy-status","autonomy-next","approval-status","self-build-status","forex-practice")]
     [Parameter(Position=0)]
     [string]$Mode = "help",
     [string]$Goal = "Build next AIOS runtime loop step",
@@ -19,11 +19,17 @@
     [Parameter(Position=2)]
     [string]$PacketPreset = "",
     [ValidateSet("DRY_RUN","APPLY")]
-    [string]$ExecutionMode = "DRY_RUN"
+    [string]$ExecutionMode = "DRY_RUN",
+    [string]$ForexPracticeJobId = "",
+    [string]$ForexPracticeOutputDir = ""
 )
 
 Set-StrictMode -Off
 $ErrorActionPreference = "Stop"
+
+if ($Mode -ne "forex-practice" -and ($PSBoundParameters.ContainsKey("ForexPracticeJobId") -or $PSBoundParameters.ContainsKey("ForexPracticeOutputDir"))) {
+    throw "Forex practice options require -Mode forex-practice."
+}
 
 Write-Host "AIOS SHORTCUT START" -ForegroundColor Cyan
 Write-Host "Mode: $Mode"
@@ -468,9 +474,27 @@ function Write-AiOsControlReadout {
 }
 
 switch ($Mode) {
+    "forex-practice" {
+        if ($args.Count -ne 0) { throw "Unexpected arguments for -Mode forex-practice." }
+        foreach ($parameter in $PSBoundParameters.Keys) {
+            if ($parameter -notin @("Mode", "ForexPracticeJobId", "ForexPracticeOutputDir")) {
+                throw "Parameter $parameter cannot be combined with -Mode forex-practice."
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($ForexPracticeJobId) -or [string]::IsNullOrWhiteSpace($ForexPracticeOutputDir)) {
+            throw "Forex practice requires -ForexPracticeJobId and -ForexPracticeOutputDir."
+        }
+        $python = Join-Path $PSScriptRoot ".venv/Scripts/python.exe"
+        if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
+            $python = (Get-Command python -CommandType Application -ErrorAction Stop).Source
+        }
+        & $python -B (Join-Path $PSScriptRoot "aios.py") forex-practice --job-id $ForexPracticeJobId --output-dir $ForexPracticeOutputDir
+        exit $LASTEXITCODE
+    }
     "help" {
         Write-Host ""
         Write-Host "Available commands:"
+        Write-Host ".\aios.ps1 -Mode forex-practice -ForexPracticeJobId <new ID> -ForexPracticeOutputDir <existing folder>"
         Write-Host ".\aios.ps1 -Mode daily    # run normal daily flow"
         Write-Host ".\aios.ps1 -Mode morning  # run morning operations intelligence"
         Write-Host ".\aios.ps1 -Mode status   # show health, next action, inbox"
