@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import json
+from dataclasses import asdict, replace
+from decimal import Decimal
+from hashlib import sha256
 from math import isfinite
 import os
 from pathlib import Path
 import re
+from sqlite3 import DatabaseError
+from stat import S_ISREG
 
+from automation.forex_engine.config import ForexEngineConfig
+from automation.forex_engine.durable_journal import DurableJournal
+from automation.forex_engine.journal import JournalWriter
+from automation.forex_engine.models import Direction, EngineMode, PaperTrade, TradeOutcome, TradeStatus, utc_now_iso
 from automation.forex_engine.multi_trade_queue import build_multi_trade_queue
+from automation.forex_engine.paper_execution import PaperExecutionEngine
 from automation.forex_engine.strategy_candidates import generate_strategy_candidates
 
 from .forex_paper_session_controller import run_paper_session
@@ -19,6 +29,7 @@ SYMBOL = "EURUSD"
 STARTING_BALANCE = 500.0
 PRACTICE_UNITS = 500
 SPREAD = 0.0002
+AUTOMATIC_STOP = "automatic_stop"
 
 
 class InvalidPracticePrice(ValueError):
@@ -53,18 +64,21 @@ def _invented_market() -> dict:
     }
 
 
-def _simulated_cycle(signal: dict) -> tuple[list[dict], dict, dict]:
+def _simulated_cycle(signal: dict, *, automatic_stop: bool = False) -> tuple[list[dict], dict, dict]:
     entry_price = signal["entry_price"]
     close_price = signal["take_profit"]
     risk_percent = signal["risk_percent"]
     entry_market = {SYMBOL: {"bid": round(entry_price - SPREAD, 5), "ask": entry_price}}
-    exit_market = {SYMBOL: {"bid": close_price, "ask": round(close_price + SPREAD, 5)}}
     _check_prices(entry_market[SYMBOL], ("bid", "ask"), "Practice entry quote")
-    _check_prices(exit_market[SYMBOL], ("bid", "ask"), "Practice exit quote")
     if signal["stop_loss"] >= entry_market[SYMBOL]["bid"]:
         raise InvalidPracticePrice("The practice stop must be below the entry bid.")
     if close_price <= entry_price:
         raise InvalidPracticePrice("The practice target must be above the entry price.")
+    exit_bid = round(signal["stop_loss"] - SPREAD, 5) if automatic_stop else close_price
+    exit_market = {SYMBOL: {"bid": exit_bid, "ask": round(exit_bid + SPREAD, 5)}}
+    _check_prices(exit_market[SYMBOL], ("bid", "ask"), "Practice exit quote")
+    if automatic_stop and exit_bid >= signal["stop_loss"]:
+        raise InvalidPracticePrice("The automatic-stop test price must be below the stop.")
     # The other assessment scores are invented fixture inputs required by Trading Lab.
     evaluation = {
         "pair": SYMBOL, "cycle_phase": "evaluate",
@@ -77,38 +91,99 @@ def _simulated_cycle(signal: dict) -> tuple[list[dict], dict, dict]:
         {"pair": SYMBOL, "cycle_phase": "enter", "action": "buy", "position_size_units": PRACTICE_UNITS,
          "risk_percent": risk_percent, "stop_loss": signal["stop_loss"]},
         {"pair": SYMBOL, "cycle_phase": "monitor", "action": "hold", "market": entry_market},
-        {"pair": SYMBOL, "cycle_phase": "exit", "action": "close", "position_size_units": PRACTICE_UNITS,
-         "risk_percent": risk_percent, "market": exit_market},
     ]
+    if automatic_stop:
+        # Send a price update, leaving the existing controller to decide to close.
+        phases.append({"pair": SYMBOL, "cycle_phase": "monitor", "action": "hold", "market": exit_market})
+    else:
+        phases.append({"pair": SYMBOL, "cycle_phase": "exit", "action": "close", "position_size_units": PRACTICE_UNITS,
+                       "risk_percent": risk_percent, "market": exit_market})
     limits = {"max_position_size_units": PRACTICE_UNITS, "max_risk_percent": risk_percent,
               "daily_loss_limit": 10, "max_trades_per_day": 2, "max_open_trades": 1}
     return phases, entry_market, limits
 
 
 def _closed_once(result: dict) -> bool:
-    if (result.get("allowed") is not True or result.get("paper_only") is not True
+    if (result.get("allowed") is not True or not _controller_is_offline(result)
             or result.get("session_status") != "completed" or result.get("open_positions") != {}
-            or result.get("trades_accepted") != 2 or result.get("final_portfolio_state", {}).get("trades_today") != 2
-            or any(result.get("safety", {}).get(key) is not False
-                   for key in ("broker", "live_trading", "network_access", "real_orders"))):
+            or result.get("trades_accepted") != 2 or result.get("final_portfolio_state", {}).get("trades_today") != 2):
         return False
     records = result.get("ledger_records", [])
-    if len(records) != 2 or any(row.get("allowed") is not True for row in records):
+    if len(records) != 2:
         return False
     buy, sell = records
-    buy_price, sell_price = buy.get("fill_price"), sell.get("fill_price")
-    sell_pnl, total_pnl, cash = sell.get("realized_pnl"), result.get("realized_pnl"), result.get("final_cash")
-    if not all(_finite_number(value) for value in (buy_price, sell_price, sell_pnl, total_pnl, cash)):
+    if not _practice_fill(buy, "buy") or not _linked_close(buy, sell):
         return False
-    return (buy.get("action") == "buy" and sell.get("action") == "sell"
-            and buy.get("pair") == sell.get("pair") == SYMBOL
-            and buy_price > 0 and sell_price > 0
-            and buy.get("filled_units") == sell.get("filled_units") == PRACTICE_UNITS
-            and bool(buy.get("paper_order_id")) and bool(sell.get("paper_order_id"))
-            and buy["paper_order_id"] != sell["paper_order_id"]
+    total_pnl, cash = result.get("realized_pnl"), result.get("final_cash")
+    return (_finite_number(total_pnl) and _finite_number(cash) and total_pnl == sell["realized_pnl"]
+            and cash == round(STARTING_BALANCE + total_pnl, 2))
+
+
+def _practice_fill(record: dict, action: str) -> bool:
+    price, order_id = record.get("fill_price"), record.get("paper_order_id")
+    return (record.get("allowed") is True and record.get("action") == action and record.get("pair") == SYMBOL
+            and record.get("filled_units") == PRACTICE_UNITS and _finite_number(price) and price > 0
+            and isinstance(order_id, str) and bool(order_id))
+
+
+def _linked_close(buy: dict, sell: dict) -> bool:
+    return (_practice_fill(sell, "sell") and buy["paper_order_id"] != sell["paper_order_id"]
             and sell.get("entry_paper_order_id") == buy["paper_order_id"]
-            and total_pnl == sell_pnl
-            and cash == round(STARTING_BALANCE + sell_pnl, 2))
+            and _finite_number(sell.get("realized_pnl")))
+
+
+def _automatic_stop_verified(result: dict, phases: list[dict]) -> bool:
+    buy, sell = result["ledger_records"]
+    above_index, crossed_index = len(phases) - 2, len(phases) - 1
+    crossing_bid = phases[crossed_index]["market"][SYMBOL]["bid"]
+    expected_loss = (Decimal(str(crossing_bid)) - Decimal(str(buy["fill_price"]))) * PRACTICE_UNITS
+    steps = result.get("session_steps", [])
+    stayed_open = any(step.get("index") == above_index and step.get("phase") == "monitor" and step.get("status") == "passed"
+                      and step.get("open_positions", {}).get(SYMBOL, {}).get("units") == PRACTICE_UNITS
+                      and step.get("open_positions", {}).get(SYMBOL, {}).get("average_entry_price") == buy["fill_price"]
+                      for step in steps)
+    stopped = any(step.get("index") == crossed_index and step.get("phase") == "exit"
+                  and step.get("ledger_record") == sell for step in steps)
+    return (stayed_open and stopped and sell.get("close_reason") == "stop_loss" and sell["fill_price"] == crossing_bid
+            and expected_loss < 0 and sell["realized_pnl"] == float(expected_loss.quantize(Decimal("0.01"))))
+
+
+def _controller_is_offline(result: dict) -> bool:
+    return result.get("paper_only") is True and all(result.get("safety", {}).get(key) is False
+                                                     for key in ("broker", "live_trading", "network_access", "real_orders"))
+
+
+def _save_trade_journal(job: Path, receipt: dict) -> None:
+    result = receipt["trade_result"]
+    records = result.get("ledger_records", [])
+    if not _controller_is_offline(result) or not records:
+        return
+
+    buy = records[0]
+    if not _practice_fill(buy, "buy"):
+        raise ValueError("The practice opening record does not match the approved trade.")
+    signal = receipt["strategy_signal"]
+    entry_price = buy["fill_price"]
+    risk_amount = (entry_price - signal["stop_loss"]) * PRACTICE_UNITS
+    if risk_amount <= 0 or not _finite_number(risk_amount):
+        raise ValueError("The saved practice opening fill does not have a stop below it.")
+    trade = PaperTrade(trade_id=buy["paper_order_id"], mode=EngineMode.PAPER_ONLY, symbol=SYMBOL,
+                       timeframe="1m", direction=Direction.BUY, entry_price=entry_price,
+                       stop_loss=signal["stop_loss"], take_profit=signal["take_profit"],
+                       position_size_units=PRACTICE_UNITS, risk_amount_usd=risk_amount,
+                       confidence_score=signal["score"], metadata={"job_id": job.name, "candidate_id": signal["candidate_id"]})
+    writer = JournalWriter(job / "journal")
+    with writer.recovery_session():
+        writer.write_trade_opened(trade, request_id=job.name)
+        if len(records) > 1:
+            if len(records) != 2 or not _linked_close(buy, records[1]):
+                raise ValueError("The saved practice close does not match its opening record.")
+            sell = records[1]
+            pnl = sell["realized_pnl"]
+            outcome = TradeOutcome.WIN if pnl > 0 else TradeOutcome.LOSS if pnl < 0 else TradeOutcome.BREAKEVEN
+            writer.write_trade_closed(replace(trade, status=TradeStatus.CLOSED, exit_price=sell["fill_price"],
+                                              closed_at=utc_now_iso(), pnl_usd=pnl, outcome=outcome,
+                                              metadata={**trade.metadata, "exit_paper_order_id": sell["paper_order_id"]}))
 
 
 def _prepare(receipt: dict) -> tuple[list[dict], dict, dict] | None:
@@ -141,7 +216,7 @@ def _prepare(receipt: dict) -> tuple[list[dict], dict, dict] | None:
         return None
 
     _check_prices(signal, signal_price_fields, "Selected practice signal")
-    phases, entry_market, limits = _simulated_cycle(signal)
+    phases, entry_market, limits = _simulated_cycle(signal, automatic_stop=receipt.get("scenario") == AUTOMATIC_STOP)
     receipt["trade_inputs"] = {"phases": phases, "entry_market": entry_market, "limits": limits,
                               "assessment_scores_are_fixture_inputs": True}
     return phases, entry_market, limits
@@ -153,6 +228,9 @@ def _execute(receipt: dict, phases: list[dict], entry_market: dict, limits: dict
                                limits=limits, market=entry_market, config={"slippage_pips": 0.0, "max_spread_pips": 3.0})
     receipt["trade_result"] = result
     if _closed_once(result):
+        if receipt.get("scenario") == AUTOMATIC_STOP and not _automatic_stop_verified(result, phases):
+            receipt["block_reason"] = "automatic_stop_was_not_proved"
+            return
         receipt["status"] = "completed"
         receipt["completed_trades"] = 1
     else:
@@ -165,19 +243,25 @@ def _record_failure(receipt: dict, error: Exception) -> None:
     receipt["error"] = {"type": type(error).__name__, "message": str(error)}
 
 
-def run_offline_practice(*, job_id: str, output_dir: Path) -> tuple[Path, str]:
+def _job_path(job_id: str, output_dir: Path) -> Path:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,63}", job_id):
         raise ValueError("Use a job ID of 1 to 64 letters, digits or hyphens, starting with a letter or digit.")
     root = output_dir.resolve(strict=True)
     if not root.is_dir():
         raise NotADirectoryError(f"The practice output location is not a folder: {root}")
-    job = root / job_id
+    return root / job_id
+
+
+def run_offline_practice(*, job_id: str, output_dir: Path, automatic_stop: bool = False) -> tuple[Path, str]:
+    job = _job_path(job_id, output_dir)
     if job.exists():
         raise FileExistsError(f"Forex practice job ID already used: {job_id}.")
     result_path = job / "result.json"
     header = {"schema": "AIOS_FOREX_OFFLINE_PRACTICE.v1", "job_id": job_id, "status": "blocked",
               "mode": "PAPER_ONLY", "entry_point": "aios.py forex-practice", "fixture_id": FIXTURE_ID,
               "input_source": "BUILT_IN_INVENTED_PRICES"}
+    if automatic_stop:
+        header["scenario"] = AUTOMATIC_STOP
     receipt = dict(header)
     prepared = None
     try:
@@ -200,6 +284,14 @@ def run_offline_practice(*, job_id: str, output_dir: Path) -> tuple[Path, str]:
     except (TypeError, ValueError):
         receipt = {**header, "block_reason": "practice_result_is_not_valid_json"}
         result_json = json.dumps(receipt, indent=2)
+    else:
+        if "trade_result" in receipt:
+            try:
+                _save_trade_journal(job, receipt)
+            except Exception as error:
+                receipt.pop("completed_trades", None)
+                _record_failure(receipt, error)
+                result_json = json.dumps(receipt, allow_nan=False, indent=2)
 
     draft = job / ".result.tmp"
     with draft.open("x", encoding="utf-8", newline="\n") as output:
@@ -208,3 +300,81 @@ def run_offline_practice(*, job_id: str, output_dir: Path) -> tuple[Path, str]:
         os.fsync(output.fileno())
     os.replace(draft, result_path)
     return result_path, receipt["status"]
+
+
+def reopen_offline_practice(*, job_id: str, output_dir: Path) -> dict:
+    job = _job_path(job_id, output_dir)
+    journal = job / "journal"
+    if not journal.is_dir() or job.resolve() != job or journal.resolve() != journal:
+        raise FileNotFoundError("No local recovery journal was saved for this practice job.")
+    result_path = job / "result.json"
+    for path in (result_path, *journal.iterdir()):
+        _refuse_linked_recovery_file(path)
+    store = DurableJournal(journal)
+    if not any(path.is_file() for path in (store.marker, store.path, store.backup)):
+        raise FileNotFoundError("No recovery database was saved for this practice job.")
+
+    saved_bytes = result_path.read_bytes() if result_path.is_file() else None
+    saved_result = json.loads(saved_bytes) if saved_bytes is not None else None
+    _check_saved_numbers(saved_result)
+    if saved_result is not None and (not isinstance(saved_result, dict) or saved_result.get("job_id") != job_id
+                                     or saved_result.get("mode") != "PAPER_ONLY"):
+        raise ValueError("The saved result does not belong to this practice job.")
+
+    writer = JournalWriter(journal)
+    config = ForexEngineConfig(starting_balance_usd=STARTING_BALANCE)
+    try:
+        with PaperExecutionEngine.restartable(config, risk_engine=None, journal_writer=writer) as engine:
+            rows = list(writer.trade_events())
+            _check_saved_numbers(rows)
+            events = [row["payload"] for row in rows]
+            if not events or any(row.get("metadata", {}).get("job_id") != job_id for row in events):
+                raise ValueError("No acknowledged records for this practice job were found.")
+            exits = {row["trade_id"]: row["metadata"].get("exit_paper_order_id")
+                     for row in events if row["status"] == TradeStatus.CLOSED}
+            if any(not isinstance(order_id, str) or not order_id for order_id in exits.values()):
+                raise ValueError("A saved close is missing its practice order ID.")
+            closed = [{**asdict(trade), "exit_paper_order_id": exits[trade.trade_id]} for trade in engine.closed_trades]
+            if saved_result is not None and saved_result.get("status") == "completed":
+                _verify_completed_result(saved_result.get("trade_result", {}), engine, closed)
+            return {"status": "recovered", "job_id": job_id, "mode": "PAPER_ONLY",
+                    "result_path": str(result_path) if saved_bytes is not None else None,
+                    "result_sha256": sha256(saved_bytes).hexdigest() if saved_bytes is not None else None,
+                    "saved_result": saved_result, "daily_order_count": engine.daily_fill_count,
+                    "daily_trade_count": engine.daily_trade_count,
+                    "job_order_count": len(engine.open_trades) + 2 * len(closed),
+                    "balance": engine.current_balance_usd, "open_trades": [asdict(trade) for trade in engine.open_trades],
+                    "closed_trades": closed,
+                    "journal_sha256": {path.name: sha256(path.read_bytes()).hexdigest()
+                                       for path in sorted(journal.glob("forex_paper_journal_*.jsonl"))}}
+    except DatabaseError as error:
+        raise ValueError("The practice journal database could not be read safely.") from error
+
+
+def _check_saved_numbers(value) -> None:
+    try:
+        json.dumps(value, allow_nan=False)
+    except ValueError as error:
+        raise ValueError("The saved practice data contains a non-finite number.") from error
+
+
+def _refuse_linked_recovery_file(path: Path) -> None:
+    if path.is_symlink():
+        raise ValueError(f"Recovery refused a linked file: {path.name}")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if S_ISREG(info.st_mode) and info.st_nlink > 1:
+        raise ValueError(f"Recovery refused a linked file: {path.name}")
+
+
+def _verify_completed_result(result: dict, engine: PaperExecutionEngine, closed: list[dict]) -> None:
+    if not _closed_once(result) or len(closed) != 1 or engine.open_trades:
+        raise ValueError("The saved practice result does not match the recovered trade.")
+    trade = closed[0]
+    buy, sell = result["ledger_records"]
+    if (trade["trade_id"] != buy["paper_order_id"] or trade["entry_price"] != buy["fill_price"]
+            or trade["exit_paper_order_id"] != sell["paper_order_id"] or trade["exit_price"] != sell["fill_price"]
+            or trade["pnl_usd"] != sell["realized_pnl"] or result["final_cash"] != engine.current_balance_usd):
+        raise ValueError("The saved practice result does not match the recovered trade.")
