@@ -442,6 +442,17 @@ def _process_trade_signal(
             "ledger_record": ledger_record,
         }
 
+    if verified_close:
+        exit_price = _safe_float(execution_result.get("fill_price"))
+        if exit_price is None or exit_price <= 0:
+            reason = "missing_fill_price"
+            return False, reason, {
+                "index": index,
+                "phase": phase,
+                "risk_result": risk_result,
+                "execution_result": {"allowed": False, "blocked_reason": reason, "fill_price": None},
+            }
+
     metadata = _metadata_for_signal(signal, config)
     if strict_cycle:
         # A strict cycle settles only from accepted fills, never a projected exit.
