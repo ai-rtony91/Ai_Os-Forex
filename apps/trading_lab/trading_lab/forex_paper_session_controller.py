@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 import importlib.util
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -116,8 +117,9 @@ def _account_for_risk(portfolio_state: dict[str, Any], fallback: dict[str, Any])
         "daily_loss": portfolio_state.get("daily_loss", fallback.get("daily_loss", 0.0)),
         "daily_pnl": portfolio_state.get("realized_pnl", fallback.get("daily_pnl", 0.0)),
         "daily_loss_used": portfolio_state.get("daily_loss_used", fallback.get("daily_loss_used", 0.0)),
-        "trades_today": portfolio_state.get("trade_count", fallback.get("trades_today", 0)),
+        "trades_today": portfolio_state.get("trades_today", fallback.get("trades_today", 0)),
         "open_positions_count": portfolio_state.get("open_positions_count", fallback.get("open_positions_count", 0)),
+        "open_positions": portfolio_state.get("open_positions", {}),
         "consecutive_losses": portfolio_state.get("consecutive_losses", fallback.get("consecutive_losses", 0)),
         "portfolio_risk_percent": portfolio_state.get("portfolio_risk_percent", fallback.get("portfolio_risk_percent", 0.0)),
         "max_open_trades": fallback.get("max_open_trades", 0),
@@ -128,6 +130,14 @@ def _account_for_risk(portfolio_state: dict[str, Any], fallback: dict[str, Any])
 def _market_for_signal(signal: dict[str, Any], market: dict[str, Any]) -> dict[str, Any]:
     signal_market = signal.get("market")
     return signal_market if isinstance(signal_market, dict) else market
+
+
+def _bid_for_pair(market: dict[str, Any], pair: str) -> float | None:
+    quote = market.get(pair, market)
+    if not isinstance(quote, dict):
+        return None
+    bid = _safe_float(quote.get("bid"))
+    return bid if bid is not None and bid > 0 else None
 
 
 def _metadata_for_signal(signal: dict[str, Any], config: dict[str, Any]) -> dict[str, Any]:
@@ -364,13 +374,43 @@ def _process_trade_signal(
     session_steps: list[dict[str, Any]],
     *,
     safety_flags: dict[str, Any],
+    strict_cycle: bool = False,
+    cycle_entry: dict[str, Any] | None = None,
 ) -> tuple[bool, str | None, dict[str, Any]]:
     account_for_risk = _account_for_risk(portfolio_state, initial_account)
+    pair = str(signal.get("pair", "")).upper()
+    position = account_for_risk["open_positions"].get(pair)
+    market_for_signal = _market_for_signal(signal, market)
+    verified_close = False
+    stop_loss = None
+    if strict_cycle and phase == "enter" and position:
+        reason = "enter_pair_already_open"
+        return False, reason, {"index": index, "phase": phase,
+                               "risk_result": {"allowed": False, "blocked_reason": reason}}
+    if strict_cycle and phase == "exit":
+        units = _safe_float(signal.get("position_size_units"))
+        if (not cycle_entry or cycle_entry["pair"] != pair or not position
+                or position["side"] != "long" or units is None or units <= 0
+                or units != cycle_entry["filled_units"] or units != position["units"]):
+            reason = "exit_must_match_open_long_position"
+            return False, reason, {"index": index, "phase": phase,
+                                   "risk_result": {"allowed": False, "blocked_reason": reason}}
+        verified_close = True
+    if strict_cycle and phase == "enter" and "stop_loss" in signal:
+        stop_loss = _safe_float(signal["stop_loss"])
+        bid = _bid_for_pair(market_for_signal, pair)
+        if stop_loss is None or bid is None or not 0 < stop_loss < bid:
+            reason = "stop_loss_must_be_below_entry_bid"
+            return False, reason, {"index": index, "phase": phase,
+                                   "risk_result": {"allowed": False, "blocked_reason": reason}}
     if phase in {"enter", "exit", "auto"}:
         action = _normalized_execution_action(phase, str(signal.get("action", "")))
         signal = dict(signal)
         signal["action"] = action
-    risk_result = evaluate_risk_controls(signal, account_for_risk, limits, **safety_flags)
+    risk_result = evaluate_risk_controls(
+        signal, account_for_risk, limits, **{**safety_flags,
+            "verified_paper_close": verified_close, "reserve_close_fill": strict_cycle and phase == "enter"}
+    )
     if risk_result.get("allowed") is False:
         return False, str(risk_result.get("blocked_reason", "risk_controls_blocked")), {
             "index": index,
@@ -381,7 +421,7 @@ def _process_trade_signal(
     execution_result = simulate_paper_execution(
         signal,
         risk_result,
-        _market_for_signal(signal, market),
+        market_for_signal,
         config,
         **safety_flags,
     )
@@ -402,11 +442,15 @@ def _process_trade_signal(
             "ledger_record": ledger_record,
         }
 
+    metadata = _metadata_for_signal(signal, config)
+    if strict_cycle:
+        # A strict cycle settles only from accepted fills, never a projected exit.
+        metadata.pop("exit_price", None)
     ledger_record = build_execution_ledger_record(
         execution_result,
         signal,
         account_snapshot=account_for_risk,
-        metadata=_metadata_for_signal(signal, config),
+        metadata=metadata,
         **safety_flags,
     )
     if ledger_record.get("allowed") is not True:
@@ -417,6 +461,18 @@ def _process_trade_signal(
             "execution_result": execution_result,
             "ledger_record": ledger_record,
         }
+
+    if verified_close and cycle_entry is not None:
+        exit_fill = Decimal(str(ledger_record["fill_price"]))
+        entry_fill = Decimal(str(cycle_entry["fill_price"]))
+        close_value = (exit_fill - entry_fill) * ledger_record["filled_units"]
+        if pair == "USDJPY":
+            # The fill gives yen per dollar, and the paper balance is in dollars.
+            close_value /= exit_fill
+        ledger_record["realized_pnl"] = float(close_value.quantize(Decimal("0.01")))
+        ledger_record["entry_paper_order_id"] = cycle_entry["paper_order_id"]
+    if stop_loss is not None:
+        ledger_record["stop_loss"] = stop_loss
 
     ledger_records.append(ledger_record)
     return True, None, {
@@ -466,6 +522,7 @@ def run_paper_session(
 
     strict_cycle = _strict_cycle_enabled(signals)
     expected_phase = "evaluate" if strict_cycle else AUTO_PHASE
+    cycle_entry = None
 
     ledger_records: list[dict[str, Any]] = []
     session_steps: list[dict[str, Any]] = []
@@ -485,6 +542,7 @@ def run_paper_session(
     for index, raw_signal in enumerate(signals):
         signal = raw_signal if isinstance(raw_signal, dict) else {}
         requested_phase = _normalize_cycle_phase(signal)
+        stop_triggered = False
 
         if strict_cycle:
             if requested_phase == "invalid":
@@ -497,6 +555,9 @@ def run_paper_session(
 
             if requested_phase == AUTO_PHASE:
                 requested_phase = expected_phase
+            if (expected_phase == "exit" and requested_phase == "monitor" and cycle_entry
+                    and "stop_loss" in cycle_entry):
+                expected_phase = "monitor"
 
             if not _evaluate_transition(expected_phase, requested_phase, index, session_steps):
                 trades_attempted += 1
@@ -559,9 +620,32 @@ def run_paper_session(
                     block_reasons.append(reason)
                     _append_step_failure(session_steps, index=index, phase="monitor", reason=reason)
                     break
+                if cycle_entry and "stop_loss" in cycle_entry:
+                    pair = cycle_entry["pair"]
+                    price_update = _market_for_signal(signal, {})
+                    monitor_pair = str(signal.get("pair", "")).upper()
+                    nested_quote = isinstance(price_update.get(pair), dict)
+                    bid = _bid_for_pair(price_update, pair) if (
+                        monitor_pair == pair or (not monitor_pair and nested_quote)
+                    ) else None
+                    if bid is None:
+                        reason = "missing_stop_monitor_bid"
+                        block_reasons.append(reason)
+                        _append_step_failure(session_steps, index, "monitor", reason)
+                        break
+                    if bid <= cycle_entry["stop_loss"]:
+                        signal = {
+                            "pair": pair,
+                            "action": "close",
+                            "position_size_units": cycle_entry["filled_units"],
+                            "risk_percent": 0.0,
+                            "market": price_update,
+                        }
+                        stop_triggered = True
                 _append_monitor_step(index, portfolio_state, session_steps)
                 expected_phase = "exit"
-                continue
+                if not stop_triggered:
+                    continue
 
             if expected_phase == "enter":
                 action = str(signal.get("action", "")).lower()
@@ -590,6 +674,7 @@ def run_paper_session(
                     ledger_records,
                     session_steps,
                     safety_flags=safety_flags,
+                    strict_cycle=True,
                 )
                 trades_attempted += 1
                 if not allowed:
@@ -612,6 +697,7 @@ def run_paper_session(
                     )
                     break
                 session_steps.append({**step, "portfolio_state": portfolio_state})
+                cycle_entry = step["ledger_record"]
                 expected_phase = "monitor"
                 continue
 
@@ -648,6 +734,8 @@ def run_paper_session(
                     ledger_records,
                     session_steps,
                     safety_flags=safety_flags,
+                    strict_cycle=True,
+                    cycle_entry=cycle_entry,
                 )
                 trades_attempted += 1
                 if not allowed:
@@ -656,6 +744,8 @@ def run_paper_session(
                     session_steps.append(step)
                     break
 
+                if stop_triggered:
+                    step["ledger_record"]["close_reason"] = "stop_loss"
                 trades_accepted += 1
                 portfolio_state = build_portfolio_state(ledger_records, initial_account, market, limits, **_base_safety())
                 if portfolio_state.get("allowed") is False:
@@ -670,6 +760,7 @@ def run_paper_session(
                     )
                     break
                 session_steps.append({**step, "portfolio_state": portfolio_state})
+                cycle_entry = None
                 expected_phase = "evaluate"
                 continue
 
@@ -721,7 +812,12 @@ def run_paper_session(
 
             session_steps.append({**step, "portfolio_state": portfolio_state})
 
-    session_status = "completed" if not block_reasons else "stopped_blocked"
+    if block_reasons:
+        session_status = "stopped_blocked"
+    elif strict_cycle and expected_phase != "evaluate":
+        session_status = "incomplete"
+    else:
+        session_status = "completed"
     final_next_safe_action = _final_safe_action(strict_cycle, expected_phase)
 
     return {

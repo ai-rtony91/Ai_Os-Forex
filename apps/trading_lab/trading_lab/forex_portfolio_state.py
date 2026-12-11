@@ -48,6 +48,7 @@ def _blocked(reason: str) -> dict[str, Any]:
         "drawdown_percent": 0.0,
         "portfolio_risk_percent": 0.0,
         "trade_count": 0,
+        "trades_today": 0,
         "consecutive_losses": 0,
         "session_count": 0,
         "last_update_timestamp": None,
@@ -418,8 +419,9 @@ def build_portfolio_state(
         portfolio_risk_percent = 0.0
 
     open_trade_count = len(open_positions)
+    trades_today = max(0, _as_int(account.get("trades_today"))) + trade_count
     next_allowed, next_blocked_reason = _next_trade_gate(
-        trade_count=trade_count,
+        trade_count=trades_today,
         daily_loss_used=daily_loss_used,
         exposure_by_symbol=exposure_by_symbol,
         open_trade_count=open_trade_count,
@@ -463,6 +465,7 @@ def build_portfolio_state(
         "drawdown_percent": drawdown_percent,
         "portfolio_risk_percent": portfolio_risk_percent,
         "trade_count": trade_count,
+        "trades_today": trades_today,
         "consecutive_losses": consecutive_losses,
         "session_count": session_count,
         "last_update_timestamp": last_update_timestamp,

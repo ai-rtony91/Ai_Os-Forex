@@ -139,12 +139,12 @@ def _daily_loss_limit_hit(account: dict[str, Any], limits: dict[str, Any]) -> bo
     return observed_loss >= daily_loss_limit
 
 
-def _max_trades_limit_hit(account: dict[str, Any], limits: dict[str, Any]) -> bool:
-    max_trades = int(_number(limits.get("max_trades_per_day"), 0.0))
+def _max_trades_limit_hit(account: dict[str, Any], limits: dict[str, Any], *, reserve_close_fill: bool = False) -> bool:
+    max_trades = int(_number(limits.get("max_trades_per_day", limits.get("max_trades")), 0.0))
     if max_trades <= 0:
         return False
     trades_today = int(_number(account.get("trades_today"), 0.0))
-    return trades_today >= max_trades
+    return trades_today + int(reserve_close_fill) >= max_trades
 
 
 def _max_consecutive_losses_hit(account: dict[str, Any], limits: dict[str, Any]) -> bool:
@@ -251,6 +251,9 @@ def evaluate_risk_controls(
     signal: dict[str, Any],
     account: dict[str, Any],
     limits: dict[str, Any],
+    *,
+    verified_paper_close: bool = False,
+    reserve_close_fill: bool = False,
     **safety_flags: Any,
 ) -> dict[str, Any]:
     if not isinstance(signal, dict):
@@ -287,7 +290,7 @@ def evaluate_risk_controls(
         risk_percent = 0.0
 
     daily_limit_hit = _daily_loss_limit_hit(account, limits)
-    trades_limit_hit = _max_trades_limit_hit(account, limits)
+    trades_limit_hit = _max_trades_limit_hit(account, limits, reserve_close_fill=reserve_close_fill is True)
     consecutive_losses = _to_int(account.get("consecutive_losses", account.get("consecutive_loss_count")), 0)
     consecutive_losses_hit = _max_consecutive_losses_hit(account, limits)
     open_trades_limit_hit = _open_trades_limit_hit(account, limits)
@@ -599,7 +602,12 @@ def evaluate_risk_controls(
             daily_loss_limit_hit=daily_limit_hit,
             max_trades_limit_hit=trades_limit_hit,
         )
-    if open_trades_limit_hit:
+    positions = account.get("open_positions")
+    position = positions.get(pair) if isinstance(positions, dict) else None
+    closing_open_long = (verified_paper_close is True and action == "sell" and isinstance(position, dict)
+                         and position.get("side") == "long" and position_size_units > 0
+                         and position_size_units == position.get("units"))
+    if open_trades_limit_hit and not closing_open_long:
         return _blocked(
             "max_open_trades_limit_hit",
             pair=pair,
