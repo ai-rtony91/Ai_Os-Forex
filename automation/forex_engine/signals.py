@@ -1,6 +1,25 @@
 """Signal validation and demo signals for PAPER_ONLY simulation."""
 
+import math
+
 from automation.forex_engine.models import Direction, ForexSignal, utc_now_iso
+
+
+def invalid_signal_price_reason(signal: ForexSignal) -> str | None:
+    for label, price in (
+        ("Entry", signal.entry_price),
+        ("Stop loss", signal.stop_loss),
+        ("Take profit", signal.take_profit),
+    ):
+        if isinstance(price, bool) or not isinstance(price, (int, float)):
+            return f"{label} price must be a finite number."
+        try:
+            finite = math.isfinite(price)
+        except OverflowError:
+            finite = False
+        if not finite:
+            return f"{label} price must be a finite number."
+    return None
 
 
 def validate_signal(signal: ForexSignal, config) -> list:
@@ -15,6 +34,9 @@ def validate_signal(signal: ForexSignal, config) -> list:
 
     if signal.direction not in (Direction.BUY, Direction.SELL):
         raise ValueError("Direction must be BUY or SELL.")
+    invalid_price = invalid_signal_price_reason(signal)
+    if invalid_price is not None:
+        raise ValueError(invalid_price)
     if signal.entry_price <= 0:
         raise ValueError("Entry price must be positive.")
     if signal.stop_loss <= 0:

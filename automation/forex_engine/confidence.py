@@ -1,6 +1,7 @@
 """Deterministic confidence scoring for PAPER_ONLY Sprint 1 signals."""
 
 from automation.forex_engine.models import ConfidenceAssessment, Direction
+from automation.forex_engine.signals import invalid_signal_price_reason
 
 
 class ConfidenceEngine:
@@ -8,6 +9,11 @@ class ConfidenceEngine:
         self.config = config
 
     def score_signal(self, signal, regime=None) -> ConfidenceAssessment:
+        invalid_price = invalid_signal_price_reason(signal)
+        if invalid_price is not None:
+            return ConfidenceAssessment(score=0, reasons=[invalid_price],
+                                        allowed=False, blocked_reason=invalid_price)
+
         score = 50
         reasons = ["Base deterministic PAPER_ONLY confidence score: 50."]
 
