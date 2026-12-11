@@ -294,6 +294,24 @@ def test_usdjpy_close_converts_yen_to_dollars_and_links_the_entry() -> None:
     assert exit_fill["entry_paper_order_id"] == entry["paper_order_id"]
 
 
+def test_usdjpy_invalid_exit_fill_leaves_the_trade_open() -> None:
+    evaluation = {**evaluate_signal(), "ranked_pairs": [{
+        "pair": "USDJPY", "rank": 1, "proposed_allocation_percent": 0.5,
+    }]}
+    for bid, ask in ((0.0, 0.01), ("NaN", 155.14), ("Infinity", 155.14)):
+        close = {**exit_signal(), "market": {"USDJPY": {"bid": bid, "ask": ask}}}
+        result = run_cycle(
+            [{**step, "pair": "USDJPY"} for step in [evaluation, enter_signal(), monitor_signal(), close]],
+            market={"USDJPY": {"bid": 155, "ask": 155.02}},
+        )
+        assert result["session_status"] == "stopped_blocked"
+        assert result["block_reasons"] == ["missing_fill_price"]
+        assert result["open_positions"]["USDJPY"]["units"] == 1000
+        assert [fill["action"] for fill in result["ledger_records"]] == ["buy"]
+        assert result["final_cash"] == 1000
+        assert result["realized_pnl"] == 0.0
+
+
 def test_close_flag_alone_cannot_bypass_the_open_trade_limit() -> None:
     risk = load_module().evaluate_risk_controls(
         {"pair": "EURUSD", "action": "sell", "position_size_units": 1000, "risk_percent": 0.5},
