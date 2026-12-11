@@ -51,3 +51,17 @@ python -m automation.forex_engine.run_stress_and_oos_demo
 ```
 
 Expected fields include fixtures, stress scenarios, stress survival percent, heldout consistency, worst stress PnL, degradation percent, combined classification, live ready false, protected gate required true, and the next safe action.
+
+
+## Before scaling historical replay
+
+This is a checklist for future offline research using historical quotes, not a change to the local fixture test scope above. Run nothing without the existing approval and data-use gates.
+
+1. Prove one EUR/USD replay first. Pin the input data, evaluator version, dates, and cost assumptions. Use bid and ask quotes, reconcile each recorded fill to its input, and have a separate reviewer confirm the saved result after spread, fees, and assumed slippage.
+2. Scale the verified evaluator, not the number of untracked guesses. Give candidate strategies distinct hypotheses, compare them at the same risk and cost assumptions, and log every completed, rejected, or failed attempt. Keep net results, drawdown, and the reason each candidate advanced or stopped.
+3. Keep a later date range out of tuning. Freeze the finalists and their rules before opening it. If the team tunes a strategy after seeing that result, treat the period as used and reserve a fresh test period.
+4. A strong offline result earns review for broker paper testing, not permission to start paper or live trading. Keep historical replay, broker paper, and live evidence separate.
+
+**Why:** Trying many variations makes it easier to find a historical winner by chance. AI should propose hypotheses and schedule offline comparisons, but it must not choose the final test after seeing results, change the judging rules, or review its own claims. A fixed evaluator measures results; an independent reviewer verifies the evidence. Historical replay screens candidates quickly. Broker paper testing is still needed to observe the strategy and order handling on new market data without risking money. It is not live-trading approval.
+
+Reference: [The Probability of Backtest Overfitting](https://escholarship.org/uc/item/4w1110bb).
