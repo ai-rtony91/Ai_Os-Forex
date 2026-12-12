@@ -179,6 +179,22 @@ export function projectMarketIntelligenceEvidence(saved) {
   }
 }
 
+function researchFileStamp(stats) {
+  return [stats.dev, stats.ino, stats.size, stats.mtimeNs, stats.ctimeNs].join(':')
+}
+
+function researchPathStamp(filePath) {
+  const stats = fs.lstatSync(filePath, { bigint: true })
+  if (!stats.isFile() || fs.realpathSync(filePath) !== filePath) throw new Error('RESEARCH_PATH_REJECTED')
+  return researchFileStamp(stats)
+}
+
+function assertResearchFilesUnchanged(files) {
+  for (const file of files.filter(Boolean)) {
+    if (researchPathStamp(file.filePath) !== file.stamp) throw new Error('RESEARCH_RECORD_CHANGED')
+  }
+}
+
 function boundedResearchRead(repoRoot, relativePath, fixedCode = false) {
   const expected = path.resolve(repoRoot, relativePath)
   const realRoot = fs.realpathSync(repoRoot)
@@ -186,21 +202,32 @@ function boundedResearchRead(repoRoot, relativePath, fixedCode = false) {
   if (fixedCode && !FIXED_RESEARCH_CODE.includes(relativePath)) throw new Error('RESEARCH_CODE_PATH_REJECTED')
   const allowedRoot = fixedCode ? realRoot : path.join(realRoot, RESEARCH_RELATIVE_ROOT)
   if (!realPath.startsWith(`${allowedRoot}${path.sep}`) || realPath !== path.join(realRoot, relativePath)) throw new Error('RESEARCH_PATH_REJECTED')
-  const fd = fs.openSync(realPath, 'r')
+  const expectedStamp = researchPathStamp(realPath)
+  const fd = fs.openSync(realPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0))
   try {
-    const before = fs.fstatSync(fd)
-    if (!before.isFile() || before.size > RESEARCH_MAX_FILE_BYTES) throw new Error('RESEARCH_RECORD_TOO_LARGE')
-    const buffer = Buffer.alloc(before.size)
+    const before = fs.fstatSync(fd, { bigint: true })
+    const stamp = researchFileStamp(before)
+    // Confirm the opened handle still refers to the validated path before any read.
+    if (stamp !== expectedStamp || researchPathStamp(realPath) !== stamp) throw new Error('RESEARCH_RECORD_CHANGED')
+    if (!before.isFile() || before.size > BigInt(RESEARCH_MAX_FILE_BYTES)) throw new Error('RESEARCH_RECORD_TOO_LARGE')
+    const buffer = Buffer.alloc(Number(before.size))
     let offset = 0
     while (offset < buffer.length) {
       const count = fs.readSync(fd, buffer, offset, buffer.length - offset, offset)
       if (!count) throw new Error('RESEARCH_RECORD_CHANGED')
       offset += count
     }
-    const after = fs.fstatSync(fd)
-    if (after.size !== before.size || after.mtimeMs !== before.mtimeMs) throw new Error('RESEARCH_RECORD_CHANGED')
-    return { text: buffer.toString('utf8').replace(/^\uFEFF/, ''), sha256: createHash('sha256').update(buffer).digest('hex'), stamp: `${before.size}:${before.mtimeMs}:${before.ino}`, filePath: realPath, modifiedAt: new Date(before.mtimeMs).toISOString() }
+    const after = fs.fstatSync(fd, { bigint: true })
+    if (researchFileStamp(after) !== stamp || researchPathStamp(realPath) !== stamp) throw new Error('RESEARCH_RECORD_CHANGED')
+    return { text: buffer.toString('utf8').replace(/^\uFEFF/, ''), sha256: createHash('sha256').update(buffer).digest('hex'), stamp, filePath: realPath, recordId: path.basename(relativePath), modifiedAt: new Date(Number(before.mtimeMs)).toISOString() }
   } finally { fs.closeSync(fd) }
+}
+
+function attachResearchSources(envelope, files) {
+  const sourceRecords = files.filter(Boolean).map((file) => ({ record_id: file.recordId, sha256: file.sha256, saved_at: file.modifiedAt }))
+  envelope.data.source_records = sourceRecords
+  envelope.data.evidence_snapshot_id = createHash('sha256').update(JSON.stringify(sourceRecords.map(({ record_id, sha256 }) => [record_id, sha256]))).digest('hex')
+  return envelope
 }
 
 export function readResearchStatus(dashboardRoot, now = new Date()) {
@@ -229,11 +256,8 @@ export function readResearchStatus(dashboardRoot, now = new Date()) {
         return typeof expectedHash === 'string' && boundedResearchRead(repoRoot, relative, true).sha256 === expectedHash
       })
     } catch { observationFile = null; observation = null }
-    for (const file of [checkpointFile, receiptFile, warehouseFile, observationFile].filter(Boolean)) {
-      const after = fs.statSync(file.filePath)
-      if (`${after.size}:${after.mtimeMs}:${after.ino}` !== file.stamp) throw new Error('RESEARCH_RECORD_CHANGED')
-    }
-    return projectResearchEvidence({ checkpoint, receipts, warehouse, observation, receiptSavedAt: receiptFile.modifiedAt, now })
+    assertResearchFilesUnchanged([checkpointFile, receiptFile, warehouseFile, observationFile])
+    return attachResearchSources(projectResearchEvidence({ checkpoint, receipts, warehouse, observation, receiptSavedAt: receiptFile.modifiedAt, now }), [checkpointFile, receiptFile, warehouseFile, observationFile])
   } catch {
     // Never expose paths, arbitrary exception messages, credentials, or old data as live progress.
     return createEnvelope({ source: 'unavailable', mode: 'LIVE_BLOCKED', freshness: 'UNKNOWN', data: {
@@ -278,11 +302,10 @@ export function readResearchHistory(dashboardRoot, query = {}) {
     const files = ['RESULT_RECEIPTS.jsonl', 'POSTMORTEMS.jsonl', 'HOT_COLD_UPDATE_RECEIPT.json'].map((name) => boundedResearchRead(repoRoot, `${RESEARCH_RELATIVE_ROOT}/${name}`))
     const lines = (file) => file.text.split(/\r?\n/).filter((line) => line.trim()).map((line) => JSON.parse(line))
     const result = projectResearchHistory({ receipts: lines(files[0]), postmortems: lines(files[1]), heat: JSON.parse(files[2].text), ...query })
-    for (const file of files) {
-      const after = fs.statSync(file.filePath)
-      if (`${after.size}:${after.mtimeMs}:${after.ino}` !== file.stamp) throw new Error('RESEARCH_RECORD_CHANGED')
-    }
-    return result
+    assertResearchFilesUnchanged(files)
+    // History contains saved evidence. The request time is not its source timestamp.
+    result.as_of = files.map((file) => file.modifiedAt).sort().at(-1)
+    return attachResearchSources(result, files)
   } catch {
     return createEnvelope({ source: 'unavailable', mode: 'LIVE_BLOCKED', data: { rows: [], record_kind: 'RESEARCH_HISTORY_UNAVAILABLE', read_only: true } })
   }

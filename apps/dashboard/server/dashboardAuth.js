@@ -11,6 +11,14 @@ const AUTH_PATHS = new Set([
   '/auth/turnstile',
 ])
 
+// These routes carry evidence even when no HTML page was requested.
+// A Host header or a claimed BOSS/supervisor role never substitutes for a session.
+export function isProtectedDashboardDataPath(pathname) {
+  return pathname === '/api' || pathname.startsWith('/api/')
+    || pathname === '/aios-dashboard-projection'
+    || pathname === '/live-data/autonomy_bridge_state.json'
+}
+
 const COOKIE_NAMES = Object.freeze({
   state: '__Host-aios-auth-state',
   pending: '__Host-aios-auth-pending',
@@ -30,19 +38,19 @@ function constantTimeEqual(left, right) {
   return a.length === b.length && crypto.timingSafeEqual(a, b)
 }
 
-function signValue(value, secret) {
-  return crypto.createHmac('sha256', secret).update(value).digest('base64url')
+function signValue(value, secret, purpose) {
+  return crypto.createHmac('sha256', secret).update(`${purpose}\0${value}`).digest('base64url')
 }
 
-function encodeSignedCookie(payload, secret) {
+function encodeSignedCookie(payload, secret, purpose) {
   const value = Buffer.from(JSON.stringify(payload)).toString('base64url')
-  return `${value}.${signValue(value, secret)}`
+  return `${value}.${signValue(value, secret, purpose)}`
 }
 
-function decodeSignedCookie(value, secret, now) {
+function decodeSignedCookie(value, secret, now, purpose) {
   if (!value || !secret) return null
   const [payload, signature, extra] = String(value).split('.')
-  if (!payload || !signature || extra || !constantTimeEqual(signature, signValue(payload, secret))) return null
+  if (!payload || !signature || extra || !constantTimeEqual(signature, signValue(payload, secret, purpose))) return null
   try {
     const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'))
     if (!Number.isFinite(decoded.expiresAt) || decoded.expiresAt <= now()) return null
@@ -160,12 +168,12 @@ export function createDashboardAuth(options = {}) {
 
   function sessionFromRequest(request) {
     const cookies = parseCookies(request.headers.cookie)
-    return decodeSignedCookie(cookies[COOKIE_NAMES.session], config.sessionSecret, now)
+    return decodeSignedCookie(cookies[COOKIE_NAMES.session], config.sessionSecret, now, COOKIE_NAMES.session)
   }
 
   function pendingFromRequest(request) {
     const cookies = parseCookies(request.headers.cookie)
-    return decodeSignedCookie(cookies[COOKIE_NAMES.pending], config.sessionSecret, now)
+    return decodeSignedCookie(cookies[COOKIE_NAMES.pending], config.sessionSecret, now, COOKIE_NAMES.pending)
   }
 
   async function requireAccess(request, response) {
@@ -229,14 +237,14 @@ export function createDashboardAuth(options = {}) {
     authorize.searchParams.set('code_challenge_method', 'S256')
     authorize.searchParams.set('prompt', mode === 'signup' ? 'create' : 'login')
     redirect(response, authorize.toString(), [
-      cookie(COOKIE_NAMES.state, encodeSignedCookie(statePayload, config.sessionSecret), 600),
+      cookie(COOKIE_NAMES.state, encodeSignedCookie(statePayload, config.sessionSecret, COOKIE_NAMES.state), 600),
     ])
   }
 
   async function handleCallback(request, response, url) {
     if (!requireConfiguration(response) || !(await requireAccess(request, response))) return
     const cookies = parseCookies(request.headers.cookie)
-    const stateCookie = decodeSignedCookie(cookies[COOKIE_NAMES.state], config.sessionSecret, now)
+    const stateCookie = decodeSignedCookie(cookies[COOKIE_NAMES.state], config.sessionSecret, now, COOKIE_NAMES.state)
     const state = url.searchParams.get('state')
     const code = url.searchParams.get('code')
     if (!stateCookie || !state || !constantTimeEqual(stateCookie.state, state) || !code) {
@@ -257,7 +265,7 @@ export function createDashboardAuth(options = {}) {
         email: identity.email || identity.preferred_username || '',
         csrfToken,
         expiresAt: now() + 10 * 60 * 1000,
-      }, config.sessionSecret)
+      }, config.sessionSecret, COOKIE_NAMES.pending)
       redirect(response, '/login?stage=turnstile', [
         cookie(COOKIE_NAMES.state, '', 0),
         cookie(COOKIE_NAMES.pending, pending, 600),
@@ -331,7 +339,7 @@ export function createDashboardAuth(options = {}) {
       email: pending.email,
       csrfToken: randomToken(randomBytes),
       expiresAt: now() + 8 * 60 * 60 * 1000,
-    }, config.sessionSecret)
+    }, config.sessionSecret, COOKIE_NAMES.session)
     sendJson(response, 200, { authenticated: true, destination: '/overview' }, {
       'set-cookie': [cookie(COOKIE_NAMES.pending, '', 0), cookie(COOKIE_NAMES.session, session, 8 * 60 * 60)],
     })
@@ -351,7 +359,22 @@ export function createDashboardAuth(options = {}) {
 
   async function handler(request, response) {
     const url = new URL(request.url, config.publicOrigin || 'https://dashboard.invalid')
-    if (!AUTH_PATHS.has(url.pathname)) return false
+    if (!AUTH_PATHS.has(url.pathname)) {
+      if (!isProtectedDashboardDataPath(url.pathname)) return false
+      if (!requireConfiguration(response) || !(await requireAccess(request, response))) return true
+      const session = sessionFromRequest(request)
+      if (!session?.sub) {
+        sendJson(response, 401, { authenticated: false, code: 'AUTH_SESSION_REQUIRED' })
+        return true
+      }
+      // Do not keep streaming research after the verified session expires.
+      if (url.pathname === '/api/v1/dashboard/events' && typeof response.once === 'function') {
+        const expiry = setTimeout(() => response.end(), Math.max(0, session.expiresAt - now()))
+        expiry.unref?.()
+        response.once('close', () => clearTimeout(expiry))
+      }
+      return false
+    }
 
     if (url.pathname === '/auth/logout') {
       if (request.method !== 'POST') sendJson(response, 405, { code: 'METHOD_NOT_ALLOWED' }, { allow: 'POST' })

@@ -1,0 +1,19 @@
+.researchEvidence{display:grid;gap:18px;min-width:0;color:var(--text,#e6edf3)}
+.researchEvidence h2,.researchEvidence h3{margin:0 0 12px}.researchEvidence p{line-height:1.6;color:#c0cddd}
+.researchHeading{display:flex;justify-content:space-between;align-items:start;gap:18px}.researchHeading p{margin:0}
+.researchBadge{flex-shrink:0;border:1px solid #7998b3;border-radius:6px;padding:7px 10px;color:#d3eaff;font-size:.75rem}
+.researchNotice{border-left:3px solid #d6b67c;padding:10px 14px;background:rgba(214,182,124,.07)}
+.researchSummary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}
+.researchFacts{margin:0;display:grid;gap:10px}.researchFacts>div{display:grid;grid-template-columns:minmax(120px,1fr) minmax(0,1.5fr);gap:12px}
+.researchFacts dt{color:#c0cddd;font-size:.85rem;text-transform:none;letter-spacing:normal}.researchFacts dd{margin:0;overflow-wrap:anywhere;font-size:.9rem;line-height:1.5}
+.researchFilters{display:grid;grid-template-columns:2fr 1fr 1fr;gap:12px}.researchFilters label{display:grid;gap:8px;font-size:.85rem;color:#d2deec}
+.researchFilters input,.researchFilters select{width:100%;min-width:0;min-height:44px;padding:9px;border:1px solid #6b8197;border-radius:7px;background:#090f17;color:#f1f5fa;font:inherit}
+.researchRows{list-style:none;margin:16px 0;padding:0;display:grid;gap:8px;max-height:400px;overflow-y:auto}
+.researchRows button{width:100%;display:grid;gap:6px;text-align:left;padding:14px;border:1px solid #65758d;border-radius:8px;background:#0a111b;color:#e8edf5;cursor:pointer;overflow-wrap:anywhere;min-height:44px}
+.researchRows button[aria-pressed=true]{border-color:#bca0ff;background:#211930}.researchRows small{color:#c0cddd}
+.researchEvidence :is(button,input,select,summary):focus-visible{outline:3px solid #9ee8ff;outline-offset:3px}
+.researchDetail{border-top:1px solid #475568;padding-top:20px;margin-top:16px}.researchSources{padding:12px 0;border-top:1px solid #475568}
+.researchSources summary{cursor:pointer;min-height:44px;display:list-item;padding:10px 0}.researchSources ul{padding-left:20px}.researchSources li{margin:14px 0;display:grid;gap:5px}
+.researchSources code,.researchDetail code{overflow-wrap:anywhere;white-space:normal;font-size:.85rem}.researchSources p{overflow-wrap:anywhere}
+.researchReportTabs{display:flex;gap:10px;margin-bottom:20px}.researchReportTabs button{min-height:44px;padding:9px 15px;border:1px solid #65758d;border-radius:7px;background:#0a111b;color:#e8edf5;cursor:pointer}.researchReportTabs button[aria-pressed=true]{border-color:#bca0ff;background:#211930}.researchReportTabs button:focus-visible{outline:3px solid #9ee8ff;outline-offset:3px}
+@media(max-width:760px){.researchSummary,.researchFilters{grid-template-columns:1fr}.researchHeading{flex-wrap:wrap}.researchFacts>div{grid-template-columns:1fr;gap:3px}.researchRows{max-height:500px}}
