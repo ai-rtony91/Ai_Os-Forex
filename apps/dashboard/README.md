@@ -63,3 +63,47 @@ reuses these links. Research SSE events refresh this view; UI stream heartbeats
 are never research progress. The existing authentication and routes remain.
 There is no research MCP server or market queue action in this build. Monthly
 admission, real scout counts and independent proof remain blocked/unconnected.
+
+## Evidence-only research view
+
+Reports opens the research evidence view using the existing status and history
+feeds. It includes local candidate/family/route filters, receipt details, failed
+gates, bounded source fingerprints, and changes between saved snapshots observed
+in the current session. Other report placeholders remain under Other reports.
+The Assistant drawer links to Reports; it performs no model inference.
+
+Every API/evidence request passes the existing server-owned authentication check
+before data is read, including the event stream and supporting projection routes.
+Missing configuration, rejected Access assertions, and missing, expired or forged
+session cookies close access. Streams close at session expiry. Browser role
+headers and query strings do not grant access. This change adds no role grants,
+execution permissions, signing, broker connections, model calls, or persisted
+research state.
+
+Cookie signatures are bound to their state, pending-identity or session purpose;
+renaming a pending cookie cannot complete sign-in. Cookies created before this
+format change require sign-in again. Research readers reject symlinks, opened-file
+identity changes and in-place writes, including writes with restored file times.
+Polling and stream updates use the server's observation time; older responses and
+timestamp ties cannot roll the displayed evidence backward.
+
+The owner identifies Agentic Supervisor 1 as the current name for CREW SUP.
+That is an orchestration identity, not a new web access role and not an alias for
+MAIN. Existing BOSS and supervisor authority remains outside this display layer.
+No private runtime assignment was available in this checkout; this view neither
+creates one nor claims to verify an active supervisor process.
+
+Source hashes identify the exact bounded files read, not independent scientific
+verification. File times, checkpoint times, and request times remain distinct.
+The source returns at most 200 history rows; local filtering applies to that
+loaded set. Missing data and demonstration envelopes never become research proof.
+
+The browser check is `tests/research-evidence.browser.mjs`. Run it against a
+built local dashboard with `AIOS_PLAYWRIGHT_MODULE` pointing to Playwright and
+`AIOS_AXE_SCRIPT` pointing to the installed axe-core script. It defaults to
+`http://127.0.0.1:3000`; `AIOS_DASHBOARD_TEST_URL` can select another local server.
+It uses synthetic session/data responses inside the test browser only, checks
+desktop and phone widths, and saves screenshots plus full and scoped axe results
+under `AIOS_UI_EVIDENCE_DIR` (default `/tmp/aios-research-evidence`). These checks
+do not prove deployed authentication, live source availability, or physical-phone
+operation. Incomplete accessibility findings still require review.

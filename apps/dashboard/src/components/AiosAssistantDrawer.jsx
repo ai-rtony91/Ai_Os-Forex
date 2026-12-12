@@ -1,6 +1,6 @@
 const INTENTS = [
   ['Open EUR/USD', '/markets'], ['Show open trades', '/trades'], ['Show broker status', '/broker'], ['Show maintenance', '/strategy-maintenance'],
-  ['Explain a visible metric', '/overview'], ['Open Supertrend research', '/markets'], ['Show rejected signals', '/trades'], ['Open About AIOS', '/about'],
+  ['Explain a visible metric', '/overview'], ['Open research evidence', '/reports'], ['Show rejected signals', '/trades'], ['Open About AIOS', '/about'],
 ]
 export default function AiosAssistantDrawer({ open, onClose, navigate }) {
   if (!open) return null
